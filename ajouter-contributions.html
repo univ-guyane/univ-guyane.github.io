@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Ajouter des contributions</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 1rem/1.5 system-ui, sans-serif;
+      color: #172f2c;
+      background: #eaf1ee;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: clamp(1rem, 5vw, 4rem); }
+    main {
+      max-width: 39rem;
+      margin: auto;
+      padding: clamp(1.25rem, 4vw, 2.5rem);
+      border: 1px solid #ccdcd5;
+      border-radius: 1rem;
+      background: #fff;
+    }
+    h1 { margin: 0 0 0.6rem; font-size: clamp(1.7rem, 5vw, 2.3rem); line-height: 1.15; }
+    p { margin: 0; }
+    form, .champ { display: grid; }
+    [hidden] { display: none; }
+    form { margin-top: 1.75rem; gap: 1.25rem; }
+    .champ { gap: 0.35rem; min-width: 0; }
+    label { font-weight: 650; }
+    input, button { font: inherit; }
+    input[type="password"] {
+      width: 100%;
+      padding: 0.55rem 0.65rem;
+      border: 1px solid #7b9389;
+      border-radius: 0.4rem;
+    }
+    input[type="file"] { max-width: 100%; }
+    button {
+      justify-self: start;
+      padding: 0.55rem 0.85rem;
+      border: 1px solid #327065;
+      border-radius: 0.4rem;
+      background: #fff;
+      color: #16463d;
+      cursor: pointer;
+    }
+    button[type="submit"] { background: #164c42; color: #fff; }
+    button:disabled, input:disabled { opacity: 0.55; cursor: default; }
+    :focus-visible { outline: 3px solid #3b76ae; outline-offset: 3px; }
+    a { color: #164c42; font-weight: 650; }
+    .detail { color: #45645c; font-size: 0.9rem; overflow-wrap: anywhere; }
+    #statut:not(:empty) { padding: 0.7rem 0.85rem; border-radius: 0.4rem; background: #e8f4ec; }
+    #statut[data-erreur="true"] { color: #792124; background: #fcecec; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Ajouter des contributions</h1>
+    <p>Importe la liste des étudiants pour créer leurs dossiers et ajouter leurs noms chiffrés à la frise. Tout se fait sur ton ordinateur.</p>
+    <form id="import">
+      <div class="champ" id="choix-dossier" hidden>
+        <button id="choisir" type="button" aria-describedby="dossier">Choisir le dossier du projet</button>
+        <p id="dossier" class="detail">Sélectionne le dossier qui contient index.html.</p>
+      </div>
+      <div class="champ" id="choix-index" hidden>
+        <label for="index-source">Index de la frise</label>
+        <input id="index-source" type="file" accept=".html,text/html" aria-describedby="instruction-zip">
+        <p id="instruction-zip" class="detail">Sélectionne le fichier index.html à la racine du projet. Après l’import, extrais le ZIP à cet endroit et remplace l’index.</p>
+      </div>
+      <div class="champ">
+        <label for="liste">Liste des étudiants</label>
+        <input id="liste" type="file" accept=".json,application/json" aria-describedby="format" required>
+        <p id="format" class="detail">Fichier JSON avec les champs prnom et nomdefamille.</p>
+      </div>
+      <div class="champ">
+        <label for="cle">Clé de la frise</label>
+        <input id="cle" type="password" autocomplete="off" spellcheck="false" required>
+      </div>
+      <button id="ajouter" type="submit" disabled>Chiffrer et ajouter</button>
+      <p id="statut" role="status" aria-live="polite"></p>
+      <a id="telecharger" download="ajouts-frise.zip" hidden>Télécharger les ajouts (.zip)</a>
+    </form>
+  </main>
+  <script>
+    const formulaire = document.querySelector('#import');
+    const boutonChoisir = document.querySelector('#choisir');
+    const dossierAffiche = document.querySelector('#dossier');
+    const champIndex = document.querySelector('#index-source');
+    const champListe = document.querySelector('#liste');
+    const lienZip = document.querySelector('#telecharger');
+    const champCle = document.querySelector('#cle');
+    const boutonAjouter = document.querySelector('#ajouter');
+    const statut = document.querySelector('#statut');
+    const encodeur = new TextEncoder();
+    const decodeur = new TextDecoder('utf-8', { fatal: true });
+    const collateur = new Intl.Collator('fr', { sensitivity: 'base' });
+    const accesDirect = typeof window.showDirectoryPicker === 'function';
+    const chiffrementDisponible = Boolean(globalThis.crypto?.subtle);
+    let projet = null;
+
+    function afficher(message, erreur = false) {
+      statut.dataset.erreur = String(erreur);
+      statut.textContent = message;
+    }
+
+    function actualiserBouton() {
+      const source = accesDirect ? projet : champIndex.files[0];
+      boutonAjouter.disabled = !chiffrementDisponible || !source || !champListe.files.length || !champCle.value.trim();
+    }
+
+    function normaliser(texte) {
+      return texte.normalize('NFC').trim().replace(/\s+/gu, ' ');
+    }
+
+    function nomPourRecherche(texte) {
+      return normaliser(texte).toLocaleLowerCase('fr');
+    }
+
+    function depuisBase64(texte) {
+      return Uint8Array.from(atob(texte), caractere => caractere.charCodeAt(0));
+    }
+
+    function versBase64(octets) {
+      let texte = '';
+      for (const octet of octets) {
+        texte += String.fromCharCode(octet);
+      }
+      return btoa(texte);
+    }
+
+    async function lireEtudiants(fichier) {
+      let donnees;
+      try {
+        donnees = JSON.parse(await fichier.text());
+      } catch {
+        throw new Error('Le fichier doit contenir du JSON valide.');
+      }
+      if (!Array.isArray(donnees) || !donnees.flat().length) {
+        throw new Error('Le fichier doit contenir une liste d’étudiants.');
+      }
+      return donnees.flat().map((etudiant, index) => {
+        if (typeof etudiant?.prnom !== 'string' || typeof etudiant?.nomdefamille !== 'string') {
+          throw new Error(`Étudiant ${index + 1} : les champs prnom et nomdefamille doivent être des textes.`);
+        }
+        const prenom = normaliser(etudiant.prnom);
+        const famille = normaliser(etudiant.nomdefamille);
+        if (!prenom || !famille) {
+          throw new Error(`Étudiant ${index + 1} : le prénom et le nom de famille sont obligatoires.`);
+        }
+        return { nom: `${prenom} ${famille}`, famille };
+      });
+    }
+
+    async function importerCle(saisie) {
+      try {
+        const octets = depuisBase64(saisie);
+        if (octets.length !== 32) {
+          throw new Error();
+        }
+        return await crypto.subtle.importKey('raw', octets, 'AES-GCM', false, ['encrypt', 'decrypt']);
+      } catch {
+        throw new Error('La clé doit contenir 32 octets encodés en Base64.');
+      }
+    }
+
+    async function preparerIndex(html, etudiants, cle, dossiers) {
+      const liste = /(<ul id="espaces">)([\s\S]*?)(\r?\n[ \t]*<\/ul>)/u.exec(html);
+      if (!liste) {
+        throw new Error('La liste #espaces est introuvable dans index.html.');
+      }
+      const format = /<li>\s*<span data-id="(e\d+)" data-dossier="([A-Za-z0-9_-]+)" data-chiffre="([A-Za-z0-9+/=]+)" data-iv="([A-Za-z0-9+/=]+)">\2<\/span>\s*<code>\2<\/code>\s*<\/li>/gu;
+      const blocs = Array.from(liste[2].matchAll(format));
+      if (!blocs.length || liste[2].replace(format, '').trim()) {
+        throw new Error('La liste des contributions a un format différent de celui attendu.');
+      }
+
+      const nomsPresents = new Set();
+      const idsPresents = new Set();
+      const dossiersInscrits = new Set();
+      const famillesImportees = new Map(etudiants.map(({ nom, famille }) => [nomPourRecherche(nom), famille]));
+      const entrees = [];
+      let dernierNumero = 0;
+      for (const [bloc, id, dossier, chiffre, iv] of blocs) {
+        if (idsPresents.has(id) || dossiersInscrits.has(dossier)) {
+          throw new Error('La liste contient un identifiant ou un dossier en double.');
+        }
+        let nom;
+        try {
+          const clair = await crypto.subtle.decrypt({
+            name: 'AES-GCM',
+            iv: depuisBase64(iv),
+            additionalData: encodeur.encode(id)
+          }, cle, depuisBase64(chiffre));
+          nom = normaliser(decodeur.decode(clair));
+        } catch {
+          throw new Error('La clé ne déchiffre pas toutes les entrées existantes.');
+        }
+        const nomNormalise = nomPourRecherche(nom);
+        const famille = famillesImportees.get(nomNormalise) ?? nom.split(' ').at(-1);
+        entrees.push({ famille, bloc });
+        nomsPresents.add(nomNormalise);
+        idsPresents.add(id);
+        dossiersInscrits.add(dossier);
+        dossiers.add(dossier);
+        dernierNumero = Math.max(dernierNumero, Number(id.slice(1)));
+      }
+
+      const ivUtilises = new Set(Array.from(html.matchAll(/data-iv="([^"]+)"/gu), match => match[1]));
+      const finDeLigne = liste[3].startsWith('\r\n') ? '\r\n' : '\n';
+      const ajouts = [];
+      let doublons = 0;
+      for (const { nom, famille } of etudiants) {
+        const nomNormalise = nomPourRecherche(nom);
+        if (nomsPresents.has(nomNormalise)) {
+          doublons += 1;
+          continue;
+        }
+        nomsPresents.add(nomNormalise);
+        dernierNumero += 1;
+        const id = 'e' + String(dernierNumero).padStart(2, '0');
+        let dossier;
+        let ivBase64;
+        let chiffreBase64;
+        do {
+          const iv = crypto.getRandomValues(new Uint8Array(12));
+          ivBase64 = versBase64(iv);
+          if (ivUtilises.has(ivBase64)) {
+            continue;
+          }
+          ivUtilises.add(ivBase64);
+          const chiffre = new Uint8Array(await crypto.subtle.encrypt({
+            name: 'AES-GCM',
+            iv,
+            additionalData: encodeur.encode(id)
+          }, cle, encodeur.encode(nom)));
+          chiffreBase64 = versBase64(chiffre);
+          dossier = versBase64(chiffre.subarray(0, 12)).replaceAll('+', '-').replaceAll('/', '_');
+          if (dossiers.has(dossier)) {
+            dossier = undefined;
+          }
+        } while (!dossier);
+        dossiers.add(dossier);
+        ajouts.push(dossier);
+        const bloc = [
+          '<li>',
+          `          <span data-id="${id}" data-dossier="${dossier}" data-chiffre="${chiffreBase64}" data-iv="${ivBase64}">${dossier}</span>`,
+          `          <code>${dossier}</code>`,
+          '        </li>'
+        ].join(finDeLigne);
+        const position = entrees.findIndex(entree => collateur.compare(entree.famille, famille) > 0);
+        if (position === -1) {
+          entrees.push({ famille, bloc });
+        } else {
+          entrees.splice(position, 0, { famille, bloc });
+        }
+      }
+
+      const debut = liste.index + liste[1].length;
+      const fin = debut + liste[2].length;
+      const contenu = entrees.map(({ bloc }) => `${finDeLigne}        ${bloc}`).join('');
+      return { html: html.slice(0, debut) + contenu + html.slice(fin), ajouts, doublons };
+    }
+
+    async function dossierContributions(racine, options) {
+      try {
+        return await racine.getDirectoryHandle('contributions', options);
+      } catch (erreur) {
+        if (erreur.name === 'NotFoundError' && !options?.create) {
+          return null;
+        }
+        throw erreur;
+      }
+    }
+
+    async function ecrireIndex(fichier, original, contenu) {
+      const flux = await fichier.createWritable();
+      try {
+        if (await (await fichier.getFile()).text() !== original) {
+          throw new Error('index.html a changé pendant l’import. Relance l’ajout.');
+        }
+        await flux.write(contenu);
+        await flux.close();
+      } catch (erreur) {
+        await flux.abort().catch(() => {});
+        throw erreur;
+      }
+    }
+
+    async function appliquer(racine, fichierJson, saisieCle) {
+      const etudiants = await lireEtudiants(fichierJson);
+      const cle = await importerCle(saisieCle);
+      const index = await racine.getFileHandle('index.html');
+      const original = await (await index.getFile()).text();
+      let contributions = await dossierContributions(racine);
+      const dossiers = new Set();
+      if (contributions) {
+        for await (const nom of contributions.keys()) {
+          dossiers.add(nom);
+        }
+      }
+      const resultat = await preparerIndex(original, etudiants, cle, dossiers);
+      if (!resultat.ajouts.length) {
+        return resultat;
+      }
+
+      contributions ??= await dossierContributions(racine, { create: true });
+      const crees = [];
+      try {
+        for (const nom of resultat.ajouts) {
+          const dossier = await contributions.getDirectoryHandle(nom, { create: true });
+          crees.push(nom);
+          await dossier.getFileHandle('index.html', { create: true });
+          await dossier.getFileHandle('style.css', { create: true });
+        }
+        await ecrireIndex(index, original, resultat.html);
+      } catch (erreur) {
+        const nettoyages = await Promise.allSettled(crees.map(nom => contributions.removeEntry(nom, { recursive: true })));
+        if (nettoyages.some(nettoyage => nettoyage.status === 'rejected')) {
+          throw new Error(`${erreur.message} Vérifie les nouveaux dossiers dans contributions.`);
+        }
+        throw erreur;
+      }
+      return resultat;
+    }
+
+    function crc32(octets) {
+      let crc = 0xffffffff;
+      for (const octet of octets) {
+        crc ^= octet;
+        for (let bit = 0; bit < 8; bit += 1) {
+          const bitFaible = crc & 1;
+          crc >>>= 1;
+          if (bitFaible) {
+            crc ^= 0xedb88320;
+          }
+        }
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    function construireZip(fichiers) {
+      const fichiersLocaux = [];
+      const indexZip = [];
+      let position = 0;
+      let tailleIndex = 0;
+      if (fichiers.length >= 0xffff) {
+        throw new Error('Cette liste est trop grande pour un seul ZIP.');
+      }
+
+      for (const [chemin, texte] of fichiers) {
+        const nom = encodeur.encode(chemin);
+        const contenu = encodeur.encode(texte);
+        const crc = crc32(contenu);
+
+        const local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0, 0x04034b50, true);
+        local.setUint16(4, 20, true);
+        local.setUint16(12, 0x21, true);
+        local.setUint32(14, crc, true);
+        local.setUint32(18, contenu.length, true);
+        local.setUint32(22, contenu.length, true);
+        local.setUint16(26, nom.length, true);
+        fichiersLocaux.push(local.buffer, nom, contenu);
+
+        const central = new DataView(new ArrayBuffer(46));
+        central.setUint32(0, 0x02014b50, true);
+        central.setUint16(4, 20, true);
+        central.setUint16(6, 20, true);
+        central.setUint16(14, 0x21, true);
+        central.setUint32(16, crc, true);
+        central.setUint32(20, contenu.length, true);
+        central.setUint32(24, contenu.length, true);
+        central.setUint16(28, nom.length, true);
+        central.setUint32(42, position, true);
+        indexZip.push(central.buffer, nom);
+
+        position += local.byteLength + nom.length + contenu.length;
+        tailleIndex += central.byteLength + nom.length;
+      }
+
+      const fin = new DataView(new ArrayBuffer(22));
+      fin.setUint32(0, 0x06054b50, true);
+      fin.setUint16(8, fichiers.length, true);
+      fin.setUint16(10, fichiers.length, true);
+      fin.setUint32(12, tailleIndex, true);
+      fin.setUint32(16, position, true);
+      return new Blob([...fichiersLocaux, ...indexZip, fin.buffer], { type: 'application/zip' });
+    }
+
+    function masquerZip() {
+      if (lienZip.hasAttribute('href')) {
+        URL.revokeObjectURL(lienZip.href);
+        lienZip.removeAttribute('href');
+      }
+      lienZip.hidden = true;
+    }
+
+    async function preparerZip(fichierIndex, fichierJson, saisieCle) {
+      const etudiants = await lireEtudiants(fichierJson);
+      const cle = await importerCle(saisieCle);
+      const resultat = await preparerIndex(await fichierIndex.text(), etudiants, cle, new Set());
+      if (resultat.ajouts.length) {
+        const fichiers = [['index.html', resultat.html]];
+        for (const dossier of resultat.ajouts) {
+          fichiers.push([`contributions/${dossier}/index.html`, ''], [`contributions/${dossier}/style.css`, '']);
+        }
+        lienZip.href = URL.createObjectURL(construireZip(fichiers));
+        lienZip.hidden = false;
+      }
+      return resultat;
+    }
+
+    boutonChoisir.addEventListener('click', async () => {
+      try {
+        const dossier = await window.showDirectoryPicker({ id: 'frise-contributions', mode: 'readwrite' });
+        try {
+          await dossier.getFileHandle('index.html');
+        } catch {
+          throw new Error('Sélectionne la racine du projet, qui contient index.html.');
+        }
+        projet = dossier;
+        dossierAffiche.textContent = dossier.name;
+        afficher('');
+        actualiserBouton();
+      } catch (erreur) {
+        if (erreur.name !== 'AbortError') {
+          afficher(erreur.message, true);
+        }
+      }
+    });
+
+    for (const champ of [champIndex, champListe]) {
+      champ.addEventListener('change', () => {
+        masquerZip();
+        afficher('');
+        actualiserBouton();
+      });
+    }
+    champCle.addEventListener('input', actualiserBouton);
+    formulaire.addEventListener('submit', async evenement => {
+      evenement.preventDefault();
+      if (boutonAjouter.disabled) {
+        return;
+      }
+      masquerZip();
+      for (const element of [boutonAjouter, boutonChoisir, champIndex, champListe, champCle]) {
+        element.disabled = true;
+      }
+      afficher('Import en cours…');
+      try {
+        const saisie = champCle.value.trim();
+        const fichier = champListe.files[0];
+        let resultat;
+        let action;
+        if (accesDirect) {
+          resultat = await appliquer(projet, fichier, saisie);
+          action = 'ajoutée(s)';
+        } else {
+          resultat = await preparerZip(champIndex.files[0], fichier, saisie);
+          action = 'préparée(s)';
+        }
+        afficher(`${resultat.ajouts.length} contribution(s) ${action}. ${resultat.doublons} doublon(s) ignoré(s).`);
+        champCle.value = '';
+      } catch (erreur) {
+        afficher(erreur.message, true);
+      } finally {
+        for (const element of [boutonChoisir, champIndex, champListe, champCle]) {
+          element.disabled = false;
+        }
+        actualiserBouton();
+      }
+    });
+
+    document.querySelector('#choix-dossier').hidden = !accesDirect;
+    document.querySelector('#choix-index').hidden = accesDirect;
+    if (!accesDirect) {
+      champIndex.required = true;
+      boutonAjouter.textContent = 'Chiffrer et préparer le ZIP';
+    }
+    if (!chiffrementDisponible) {
+      afficher('Ouvre le fichier téléchargé dans ton navigateur pour activer le chiffrement local.', true);
+    }
+  </script>
+</body>
+</html>
